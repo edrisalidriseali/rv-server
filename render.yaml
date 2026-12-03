@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: reels-vault-api
+    runtime: python
+    plan: free
+    region: singapore
+    healthCheckPath: /health
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: RV_ADMIN_SECRET
+        sync: false
+      - key: RV_GITHUB_TOKEN
+        sync: false
+      - key: RV_GITHUB_REPO
+        value: edrisalidriseali/reels-vault-backend
+      - key: RV_OWNER_EMAIL
+        value: abdfag8@gmail.com
+      - key: RV_OWNER_PASS_HASH
+        sync: false
+      - key: RV_PUBLIC_URL
+        sync: false
