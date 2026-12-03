@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+admin_secret.key
+cookies.txt
+users_data.json
+devices_data.json
+promos_data.json
+broadcasts_data.json
+admin_notifications.json
+remote_config.json
+*.apk
+.env
