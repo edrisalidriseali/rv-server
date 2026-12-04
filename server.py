@@ -86,6 +86,7 @@ class AuthSignupRequest(BaseModel):
     deviceId: str = "local-device"
     promoCode: str = ""
     referralCodeUsed: str = ""
+    uid: str = ""
 
 
 class AuthLoginRequest(BaseModel):
@@ -434,35 +435,40 @@ def _on_startup_cloud_sync() -> None:
     _cloud_pull_all()
 
 
+_FILE_LOCK = threading.RLock()
+
+
 def _load_json(path: str, default):
     if path in _CLOUD_PERSIST_FILES and not _CLOUD_LOADED:
         _cloud_pull_all()
-    try:
-        if os.path.isfile(path):
-            with open(path, "r", encoding="utf-8") as f:
-                parsed = json.load(f)
-            if isinstance(parsed, dict) and parsed.get("_rv_enc") == 1:
-                raw = _decrypt_payload(parsed)
-                if raw is not None:
-                    return json.loads(raw.decode("utf-8"))
-                return default
-            return parsed
-    except Exception:
-        pass
+    with _FILE_LOCK:
+        try:
+            if os.path.isfile(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    parsed = json.load(f)
+                if isinstance(parsed, dict) and parsed.get("_rv_enc") == 1:
+                    raw = _decrypt_payload(parsed)
+                    if raw is not None:
+                        return json.loads(raw.decode("utf-8"))
+                    return default
+                return parsed
+        except Exception:
+            pass
     return default
 
 
 def _save_json(path: str, data) -> None:
-    if path in _ENCRYPTED_FILES:
-        raw_bytes = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        payload = _encrypt_payload(raw_bytes)
+    with _FILE_LOCK:
+        if path in _ENCRYPTED_FILES:
+            raw_bytes = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            payload = _encrypt_payload(raw_bytes)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+            _schedule_cloud_push(path)
+            return
         with open(path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
+            json.dump(data, f, ensure_ascii=False, indent=2)
         _schedule_cloud_push(path)
-        return
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    _schedule_cloud_push(path)
 
 
 def _hash_password(password: str, salt: str | None = None) -> str:
@@ -822,32 +828,35 @@ def download_apk():
                 "User-Agent": "ReelsVault-Backend",
             },
         )
-        upstream = urllib.request.urlopen(req, timeout=45)
-
-        def _iter_apk():
-            try:
-                while True:
-                    chunk = upstream.read(65536)
-                    if not chunk:
-                        break
-                    yield chunk
-            finally:
+        try:
+            upstream = urllib.request.urlopen(req, timeout=45)
+        except Exception:
+            upstream = None
+        if upstream is not None:
+            def _iter_apk():
                 try:
-                    upstream.close()
-                except Exception:
-                    pass
+                    while True:
+                        chunk = upstream.read(65536)
+                        if not chunk:
+                            break
+                        yield chunk
+                finally:
+                    try:
+                        upstream.close()
+                    except Exception:
+                        pass
 
-        headers = {
-            "Content-Disposition": 'attachment; filename="ReelsVault.apk"',
-            "Cache-Control": "no-store",
-        }
-        if asset_size:
-            headers["Content-Length"] = str(asset_size)
-        return StreamingResponse(
-            _iter_apk(),
-            media_type="application/vnd.android.package-archive",
-            headers=headers,
-        )
+            headers = {
+                "Content-Disposition": 'attachment; filename="ReelsVault.apk"',
+                "Cache-Control": "no-store",
+            }
+            if asset_size:
+                headers["Content-Length"] = str(asset_size)
+            return StreamingResponse(
+                _iter_apk(),
+                media_type="application/vnd.android.package-archive",
+                headers=headers,
+            )
 
     if external_url.startswith("http") and "/download/apk" not in external_url:
         return RedirectResponse(external_url)
@@ -977,10 +986,12 @@ def auth_signup(req: AuthSignupRequest):
     is_lifetime = False
     is_paid = False
     paid_expires_ms = None
+    monthly_price_bdt = int(cfg.get("monthlyPriceBdt", 30))
     if promo_item is not None:
-        is_lifetime, is_paid, paid_expires_ms = _compute_promo_effect(promo_item, trial_days)
-        promo_item["usedCount"] = int(promo_item.get("usedCount", 0)) + 1
-        _save_json(_PROMOS_FILE, promos)
+        is_lifetime, is_paid, paid_expires_ms = _compute_promo_effect(promo_item, trial_days, monthly_price_bdt)
+        if is_lifetime or is_paid:
+            promo_item["usedCount"] = int(promo_item.get("usedCount", 0)) + 1
+            _save_json(_PROMOS_FILE, promos)
 
     # Strict New-Account Referral Rule:
     # Only count when referral is enabled, email is brand new, AND physical deviceId has never had any account.
@@ -1018,7 +1029,8 @@ def auth_signup(req: AuthSignupRequest):
                     paid_expires_ms = now_ms + reward_days * 86_400_000
                 break
 
-    uid = uuid.uuid4().hex[:20]
+    req_uid = (req.uid or "").strip()
+    uid = req_uid if (req_uid and not any(u.get("uid") == req_uid for u in users)) else uuid.uuid4().hex[:20]
     my_ref_code = _generate_username_ref_code(req.displayName, clean_email, users)
     new_user = {
         "uid": uid,
@@ -1483,6 +1495,8 @@ def admin_payment_action(pid: str, req: PaymentActionRequest):
     target = next((p for p in payments if p.get("id") == pid), None)
     if not target:
         raise HTTPException(status_code=404, detail="পেমেন্ট রিকোয়েস্ট পাওয়া যায়নি।")
+    if target.get("status") != "pending":
+        raise HTTPException(status_code=400, detail="এই পেমেন্ট রিকোয়েস্টটি আগেই প্রসেস করা হয়েছে।")
     action = req.action.strip().lower()
     if action not in ("approve", "deny"):
         raise HTTPException(status_code=400, detail="অ্যাকশন approve অথবা deny হতে হবে।")
