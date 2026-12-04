@@ -1186,6 +1186,7 @@ def get_remote_config():
         "nagadNumber": "01302927167",
         "rocketNumber": "",
         "whatsappNumber": "+8801302927167",
+        "tutorialVideoUrl": "",
         "noticeMessage": "",
         "appDownloadUrl": "",
         "latestVersionCode": 33,
