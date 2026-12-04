@@ -1412,6 +1412,15 @@ async def update_remote_config(request: Request):
     if isinstance(incoming, dict):
         current.update(incoming)
         _save_json(_CONFIG_FILE, current)
+        dead: list[WebSocket] = []
+        payload = json.dumps({"type": "config_updated", "ts": int(time.time() * 1000)})
+        for client in list(_BROADCAST_CLIENTS):
+            try:
+                await client.send_text(payload)
+            except Exception:
+                dead.append(client)
+        for d in dead:
+            _BROADCAST_CLIENTS.discard(d)
     return current
 
 
