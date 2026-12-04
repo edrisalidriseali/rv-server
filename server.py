@@ -173,6 +173,9 @@ def _get_admin_secret() -> str:
     env_secret = (os.environ.get("RV_ADMIN_SECRET") or "").strip()
     if env_secret:
         return env_secret
+    owner_hash = (os.environ.get("RV_OWNER_PASS_HASH") or "").strip()
+    if owner_hash:
+        return hashlib.sha256(b"rv_admin_secret:" + owner_hash.encode("utf-8")).hexdigest()[:32]
     if os.path.isfile(_ADMIN_SECRET_FILE):
         try:
             with open(_ADMIN_SECRET_FILE, "r", encoding="utf-8") as f:
