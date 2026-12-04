@@ -15,14 +15,34 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+from collections import defaultdict, deque
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 import yt_dlp
 
 app = FastAPI(title="Reels Vault Media Parser")
 _MEDIA_CACHE_DIR = os.path.join(tempfile.gettempdir(), "reels_vault_cache")
 os.makedirs(_MEDIA_CACHE_DIR, exist_ok=True)
+
+_RATE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
+_RATE_LIMITED_PREFIXES = ("/auth/", "/admin/login", "/admin/2fa/", "/payments/submit", "/promos/validate", "/promos/redeem")
+
+
+@app.middleware("http")
+async def _rate_limit_middleware(request: Request, call_next):
+    path = request.url.path
+    if any(path.startswith(prefix) for prefix in _RATE_LIMITED_PREFIXES):
+        client_ip = (request.headers.get("X-Forwarded-For") or (request.client.host if request.client else "unknown")).split(",")[0].strip()
+        now = time.monotonic()
+        bucket = _RATE_BUCKETS[f"{client_ip}:{path}"]
+        while bucket and now - bucket[0] > 60.0:
+            bucket.popleft()
+        limit = 15 if path.startswith("/admin/") else 45
+        if len(bucket) >= limit:
+            return JSONResponse(status_code=429, content={"detail": "অতিরিক্ত রিকোয়েস্ট পাঠানো হয়েছে। অনুগ্রহ করে ১ মিনিট পর আবার চেষ্টা করুন।"})
+        bucket.append(now)
+    return await call_next(request)
 
 _BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -45,9 +65,13 @@ class BroadcastCreate(BaseModel):
 class PromoCreate(BaseModel):
     code: str
     appliesTo: str = "both"  # "initial", "monthly", or "both"
+    discountType: str = "percent"  # "percent" or "fixed"
     discountPercent: int = 100
+    discountAmountBdt: int = 0
     durationDays: int = -1
     maxUses: int = 1
+    isActive: bool = True
+    purpose: str = ""
 
 
 class PromoRedeem(BaseModel):
@@ -104,6 +128,33 @@ class AdminUserUpdateRequest(BaseModel):
     isPaid: bool | None = None
     isLifetimeFree: bool | None = None
     isBanned: bool | None = None
+    grantDays: int | None = None  # -1 = Lifetime, 0 = revoke, >0 = N days from now
+    unlockOwnerDevice: bool = False
+
+
+class PaymentSubmitRequest(BaseModel):
+    uid: str
+    method: str = "bKash"
+    senderNumber: str
+    trxId: str
+    amountBdt: int = 0
+    planType: str = "monthly"  # "initial", "monthly", "both"
+    promoCode: str = ""
+
+
+class PaymentActionRequest(BaseModel):
+    action: str  # "approve" or "deny"
+    durationDays: int = 30
+    note: str = ""
+
+
+class Admin2FAVerifyRequest(BaseModel):
+    code: str
+
+
+class Admin2FAToggleRequest(BaseModel):
+    enabled: bool
+    pin: str = ""
 
 
 _DATA_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -113,6 +164,8 @@ _PROMOS_FILE = os.path.join(_DATA_DIR, "promos_data.json")
 _USERS_FILE = os.path.join(_DATA_DIR, "users_data.json")
 _DEVICES_FILE = os.path.join(_DATA_DIR, "devices_data.json")
 _NOTIFS_FILE = os.path.join(_DATA_DIR, "admin_notifications.json")
+_PAYMENTS_FILE = os.path.join(_DATA_DIR, "payments_data.json")
+_ADMIN_SECURITY_FILE = os.path.join(_DATA_DIR, "admin_security.json")
 _ADMIN_SECRET_FILE = os.path.join(_DATA_DIR, "admin_secret.key")
 
 
@@ -120,6 +173,9 @@ def _get_admin_secret() -> str:
     env_secret = (os.environ.get("RV_ADMIN_SECRET") or "").strip()
     if env_secret:
         return env_secret
+    owner_hash = (os.environ.get("RV_OWNER_PASS_HASH") or "").strip()
+    if owner_hash:
+        return hashlib.sha256(b"rv_admin_secret:" + owner_hash.encode("utf-8")).hexdigest()[:32]
     if os.path.isfile(_ADMIN_SECRET_FILE):
         try:
             with open(_ADMIN_SECRET_FILE, "r", encoding="utf-8") as f:
@@ -169,17 +225,77 @@ def _validate_public_http_url(raw_url: str) -> str:
     return clean
 
 
+_ENCRYPTED_FILES = {_USERS_FILE, _PAYMENTS_FILE, _PROMOS_FILE, _ADMIN_SECURITY_FILE}
+
+
+def _data_cipher_keys() -> tuple[bytes, bytes]:
+    master = (os.environ.get("RV_DATA_KEY") or _ADMIN_SECRET).encode("utf-8")
+    enc_key = hashlib.sha256(b"rv-enc:" + master).digest()
+    mac_key = hashlib.sha256(b"rv-mac:" + master).digest()
+    return enc_key, mac_key
+
+
+def _xor_keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        block = hashlib.sha256(enc_key + nonce + counter.to_bytes(4, "big")).digest()
+        out.extend(block)
+        counter += 1
+    return bytes(out[:length])
+
+
+def _encrypt_payload(raw_bytes: bytes) -> dict:
+    enc_key, mac_key = _data_cipher_keys()
+    nonce = os.urandom(16)
+    stream = _xor_keystream(enc_key, nonce, len(raw_bytes))
+    ct = bytes(a ^ b for a, b in zip(raw_bytes, stream))
+    tag = hmac.new(mac_key, nonce + ct, hashlib.sha256).hexdigest()
+    return {
+        "_rv_enc": 1,
+        "n": base64.b64encode(nonce).decode("ascii"),
+        "c": base64.b64encode(ct).decode("ascii"),
+        "t": tag,
+    }
+
+
+def _decrypt_payload(obj: dict) -> bytes | None:
+    try:
+        enc_key, mac_key = _data_cipher_keys()
+        nonce = base64.b64decode(obj["n"])
+        ct = base64.b64decode(obj["c"])
+        expected_tag = hmac.new(mac_key, nonce + ct, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected_tag, str(obj.get("t", ""))):
+            return None
+        stream = _xor_keystream(enc_key, nonce, len(ct))
+        return bytes(a ^ b for a, b in zip(ct, stream))
+    except Exception:
+        return None
+
+
 def _load_json(path: str, default):
     try:
         if os.path.isfile(path):
             with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
+                parsed = json.load(f)
+            if isinstance(parsed, dict) and parsed.get("_rv_enc") == 1:
+                raw = _decrypt_payload(parsed)
+                if raw is not None:
+                    return json.loads(raw.decode("utf-8"))
+                return default
+            return parsed
     except Exception:
         pass
     return default
 
 
 def _save_json(path: str, data) -> None:
+    if path in _ENCRYPTED_FILES:
+        raw_bytes = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        payload = _encrypt_payload(raw_bytes)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        return
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
@@ -234,16 +350,23 @@ def _generate_username_ref_code(display_name: str, email: str, existing_users: l
     return f"{prefix}-{uuid.uuid4().hex[:5].upper()}"
 
 
-def _compute_promo_effect(promo_item: dict, trial_days: int) -> tuple[bool, bool, int | None]:
+def _compute_promo_effect(promo_item: dict, trial_days: int, monthly_price_bdt: int = 0) -> tuple[bool, bool, int | None]:
     duration_days = int(promo_item.get("durationDays", 0))
+    discount_type = promo_item.get("discountType", "percent")
     discount_percent = int(promo_item.get("discountPercent", 0))
+    discount_amount_bdt = int(promo_item.get("discountAmountBdt", 0))
     applies_to = promo_item.get("appliesTo", "both")
     now_ms = int(time.time() * 1000)
-    if duration_days == -1 and discount_percent == 100 and applies_to == "both":
+    is_full_free = (discount_type == "percent" and discount_percent >= 100) or (
+        discount_type == "fixed" and monthly_price_bdt > 0 and discount_amount_bdt >= monthly_price_bdt
+    )
+    if is_full_free and duration_days == -1:
         return True, True, None
-    if discount_percent == 100 and duration_days > 0:
+    if is_full_free and duration_days > 0:
         return False, True, now_ms + duration_days * 86_400_000
-    if discount_percent == 100 and applies_to == "initial":
+    if is_full_free and applies_to == "monthly":
+        return False, True, now_ms + 30 * 86_400_000
+    if is_full_free and applies_to == "initial":
         return False, True, now_ms + trial_days * 86_400_000
     return False, False, None
 
@@ -791,6 +914,15 @@ def auth_login(req: AuthLoginRequest):
         if u.get("email", "").lower() == clean_email:
             if not _verify_password(req.password, u.get("passwordHash", "")):
                 raise HTTPException(status_code=401, detail="ইমেইল বা পাসওয়ার্ড সঠিক নয়।")
+            if u.get("isOwner"):
+                locked_dev = (u.get("ownerLockedDeviceId") or "").strip()
+                if locked_dev and device_id != "local-device" and locked_dev != device_id:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="এই পার্সোনাল ওনার অ্যাকাউন্টটি শুধুমাত্র অনুমোদিত ডিভাইসে লক করা আছে।",
+                    )
+                if not locked_dev and device_id != "local-device":
+                    u["ownerLockedDeviceId"] = device_id
             u["activeDeviceId"] = device_id
             _save_json(_USERS_FILE, users)
             # Mark this device as having used an existing account so future signups on it cannot farm referrals.
@@ -818,7 +950,8 @@ def auth_redeem_promo(req: AuthRedeemPromoRequest):
     promo_item = _find_valid_promo(promos, code)
     cfg = get_remote_config()
     trial_days = int(cfg.get("trialDays", 7))
-    is_lifetime, is_paid, paid_expires_ms = _compute_promo_effect(promo_item, trial_days)
+    monthly_price_bdt = int(cfg.get("monthlyPriceBdt", 30))
+    is_lifetime, is_paid, paid_expires_ms = _compute_promo_effect(promo_item, trial_days, monthly_price_bdt)
     if not is_lifetime and not is_paid:
         raise HTTPException(status_code=400, detail="এই প্রমো কোডটি ১০০% ফ্রি আনলক দেয় না।")
 
@@ -878,14 +1011,17 @@ def auth_change_password(req: AuthChangePasswordRequest):
 def admin_stats():
     users = _load_json(_USERS_FILE, [])
     notifs = _load_json(_NOTIFS_FILE, [])
+    payments = _load_json(_PAYMENTS_FILE, [])
     paid_or_vip = sum(1 for u in users if u.get("isPaid") or u.get("isLifetimeFree") or u.get("isOwner"))
     total_refs = sum(int(u.get("monthlyReferrals", 0)) for u in users)
     total_shares = sum(int(u.get("referralSharesCount", 0)) for u in users)
+    pending_payments = sum(1 for p in payments if p.get("status") == "pending")
     return {
         "totalUsers": len(users),
         "paidOrVip": paid_or_vip,
         "totalRefs": total_refs,
         "totalShares": total_shares,
+        "pendingPayments": pending_payments,
         "notifications": notifs[:15],
     }
 
@@ -912,10 +1048,28 @@ def admin_list_users():
 @app.post("/admin/users/{uid}/update", dependencies=[Depends(require_admin)])
 def admin_update_user(uid: str, req: AdminUserUpdateRequest):
     users = _load_json(_USERS_FILE, [])
+    now_ms = int(time.time() * 1000)
     for u in users:
         if u.get("uid") == uid:
             if u.get("isOwner"):
+                if req.unlockOwnerDevice:
+                    u["ownerLockedDeviceId"] = ""
+                    _save_json(_USERS_FILE, users)
+                    return {"profile": _public_user_dict(u)}
                 raise HTTPException(status_code=400, detail="ওনার অ্যাকাউন্টের আনলিমিটেড ফ্রি স্ট্যাটাস পরিবর্তন করা যাবে না।")
+            if req.grantDays is not None:
+                if req.grantDays == -1:
+                    u["isPaid"] = True
+                    u["isLifetimeFree"] = True
+                    u["paidExpiresAt"] = None
+                elif req.grantDays <= 0:
+                    u["isPaid"] = False
+                    u["isLifetimeFree"] = False
+                    u["paidExpiresAt"] = None
+                else:
+                    u["isPaid"] = True
+                    u["isLifetimeFree"] = False
+                    u["paidExpiresAt"] = now_ms + req.grantDays * 86_400_000
             if req.isPaid is not None:
                 u["isPaid"] = req.isPaid
             if req.isLifetimeFree is not None:
@@ -1031,13 +1185,17 @@ def get_remote_config():
         "referralEnabled": True,
         "referralThreshold": int(os.environ.get("RV_DEFAULT_REF_THRESHOLD", "5")),
         "referralRewardDays": 30,
-        "referralBaseUrl": (os.environ.get("RV_PUBLIC_URL") or "https://rels-valt.web.app").strip(),
+        "referralBaseUrl": (os.environ.get("RV_PUBLIC_URL") or "https://rv-app.onrender.com").strip(),
         "initialFeeBdt": 100,
         "referralWaivesInitialFee": True,
         "trialDays": 7,
         "monthlyPriceBdt": 30,
         "monthlyPriceUsd": 5,
+        "bkashNumber": "01302927167",
+        "nagadNumber": "01302927167",
+        "rocketNumber": "",
         "whatsappNumber": "+8801302927167",
+        "tutorialVideoUrl": "",
         "noticeMessage": "",
         "appDownloadUrl": "",
         "latestVersionCode": 33,
@@ -1062,20 +1220,159 @@ def create_promo(req: PromoCreate):
     if not code:
         raise HTTPException(status_code=400, detail="Promo code required")
     items = _load_json(_PROMOS_FILE, [])
+    existing = next((x for x in items if x.get("code") == code), None)
     items = [x for x in items if x.get("code") != code]
+    discount_type = req.discountType if req.discountType in ("percent", "fixed") else "percent"
     item = {
         "code": code,
         "appliesTo": req.appliesTo if req.appliesTo in ("initial", "monthly", "both") else "both",
-        "discountPercent": max(1, min(100, req.discountPercent)),
+        "discountType": discount_type,
+        "discountPercent": max(0, min(100, req.discountPercent)),
+        "discountAmountBdt": max(0, req.discountAmountBdt),
         "durationDays": req.durationDays,
         "maxUses": max(1, req.maxUses),
-        "usedCount": 0,
-        "isActive": True,
-        "createdAtMs": int(time.time() * 1000),
+        "usedCount": int(existing.get("usedCount", 0)) if existing else 0,
+        "isActive": req.isActive,
+        "purpose": req.purpose.strip(),
+        "createdAtMs": int(existing.get("createdAtMs", time.time() * 1000)) if existing else int(time.time() * 1000),
     }
     items.insert(0, item)
     _save_json(_PROMOS_FILE, items)
     return item
+
+
+@app.post("/promos/{code}/toggle", dependencies=[Depends(require_admin)])
+def toggle_promo(code: str):
+    target = code.strip().upper()
+    items = _load_json(_PROMOS_FILE, [])
+    for item in items:
+        if item.get("code") == target:
+            item["isActive"] = not bool(item.get("isActive", True))
+            _save_json(_PROMOS_FILE, items)
+            return item
+    raise HTTPException(status_code=404, detail="কুপন কোড পাওয়া যায়নি।")
+
+
+@app.post("/payments/submit")
+def submit_manual_payment(req: PaymentSubmitRequest):
+    trx_clean = req.trxId.strip().upper()
+    sender_clean = req.senderNumber.strip()
+    if len(trx_clean) < 4 or len(sender_clean) < 6:
+        raise HTTPException(status_code=400, detail="সঠিক ট্রানজ্যাকশন আইডি এবং সেন্ডার নম্বর দিন।")
+    users = _load_json(_USERS_FILE, [])
+    user = next((u for u in users if u.get("uid") == req.uid), None)
+    if not user:
+        raise HTTPException(status_code=404, detail="ইউজার পাওয়া যায়নি।")
+    payments = _load_json(_PAYMENTS_FILE, [])
+    if any(p.get("trxId") == trx_clean and p.get("status") != "denied" for p in payments):
+        raise HTTPException(status_code=400, detail="এই ট্রানজ্যাকশন আইডিটি ইতিমধ্যে জমা দেওয়া হয়েছে।")
+    now_ms = int(time.time() * 1000)
+    pid = f"pay_{uuid.uuid4().hex[:12]}"
+    item = {
+        "id": pid,
+        "uid": req.uid,
+        "email": user.get("email", ""),
+        "displayName": user.get("displayName", "User"),
+        "method": req.method.strip() or "bKash",
+        "senderNumber": sender_clean,
+        "trxId": trx_clean,
+        "amountBdt": max(0, int(req.amountBdt)),
+        "planType": req.planType if req.planType in ("initial", "monthly", "both") else "monthly",
+        "promoCode": req.promoCode.strip().upper(),
+        "status": "pending",
+        "adminNote": "",
+        "createdAtMs": now_ms,
+        "resolvedAtMs": None,
+    }
+    payments.insert(0, item)
+    _save_json(_PAYMENTS_FILE, payments[:500])
+
+    notifs = _load_json(_NOTIFS_FILE, [])
+    notifs.insert(0, {
+        "id": f"n_{uuid.uuid4().hex[:10]}",
+        "title": f"নতুন পেমেন্ট ({item['method']} • ৳{item['amountBdt']})",
+        "body": f"{item['displayName']} ({item['email']}) • TrxID: {trx_clean}",
+        "createdAtMs": now_ms,
+    })
+    _save_json(_NOTIFS_FILE, notifs[:50])
+    return item
+
+
+@app.get("/payments/my/{uid}")
+def get_my_payments(uid: str):
+    payments = _load_json(_PAYMENTS_FILE, [])
+    return {"items": [p for p in payments if p.get("uid") == uid][:20]}
+
+
+@app.get("/admin/payments", dependencies=[Depends(require_admin)])
+def admin_list_payments():
+    payments = _load_json(_PAYMENTS_FILE, [])
+    ordered = sorted(payments, key=lambda p: (0 if p.get("status") == "pending" else 1, -int(p.get("createdAtMs", 0))))
+    pending_count = sum(1 for p in payments if p.get("status") == "pending")
+    return {"items": ordered, "pendingCount": pending_count}
+
+
+@app.post("/admin/payments/{pid}/action", dependencies=[Depends(require_admin)])
+def admin_payment_action(pid: str, req: PaymentActionRequest):
+    payments = _load_json(_PAYMENTS_FILE, [])
+    target = next((p for p in payments if p.get("id") == pid), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="পেমেন্ট রিকোয়েস্ট পাওয়া যায়নি।")
+    action = req.action.strip().lower()
+    if action not in ("approve", "deny"):
+        raise HTTPException(status_code=400, detail="অ্যাকশন approve অথবা deny হতে হবে।")
+    now_ms = int(time.time() * 1000)
+    target["status"] = "approved" if action == "approve" else "denied"
+    target["adminNote"] = req.note.strip()
+    target["resolvedAtMs"] = now_ms
+    _save_json(_PAYMENTS_FILE, payments)
+
+    if action == "approve":
+        users = _load_json(_USERS_FILE, [])
+        for u in users:
+            if u.get("uid") == target.get("uid"):
+                if not u.get("isOwner"):
+                    days = int(req.durationDays)
+                    u["isPaid"] = True
+                    if days == -1:
+                        u["isLifetimeFree"] = True
+                        u["paidExpiresAt"] = None
+                    else:
+                        d = max(1, days)
+                        base_ms = max(now_ms, int(u.get("paidExpiresAt") or 0))
+                        u["isLifetimeFree"] = False
+                        u["paidExpiresAt"] = base_ms + d * 86_400_000
+                    _save_json(_USERS_FILE, users)
+                break
+    return target
+
+
+@app.get("/admin/2fa/status", dependencies=[Depends(require_admin)])
+def admin_2fa_status():
+    sec = _load_json(_ADMIN_SECURITY_FILE, {})
+    return {"enabled": bool(sec.get("enabled", False))}
+
+
+@app.post("/admin/2fa/toggle", dependencies=[Depends(require_admin)])
+def admin_2fa_toggle(req: Admin2FAToggleRequest):
+    if req.enabled:
+        pin = req.pin.strip()
+        if not re.fullmatch(r"\d{6}", pin):
+            raise HTTPException(status_code=400, detail="2FA চালু করতে ৬ সংখ্যার পিন দিন।")
+        _save_json(_ADMIN_SECURITY_FILE, {"enabled": True, "pinHash": _hash_password(pin)})
+        return {"enabled": True}
+    _save_json(_ADMIN_SECURITY_FILE, {"enabled": False, "pinHash": ""})
+    return {"enabled": False}
+
+
+@app.post("/admin/2fa/verify", dependencies=[Depends(require_admin)])
+def admin_2fa_verify(req: Admin2FAVerifyRequest):
+    sec = _load_json(_ADMIN_SECURITY_FILE, {})
+    if not sec.get("enabled"):
+        return {"ok": True, "enabled": False}
+    if not _verify_password(req.code.strip(), sec.get("pinHash", "")):
+        raise HTTPException(status_code=401, detail="২এফএ পিন কোডটি সঠিক নয়।")
+    return {"ok": True, "enabled": True}
 
 
 @app.delete("/promos/{code}", dependencies=[Depends(require_admin)])
@@ -1125,6 +1422,15 @@ async def update_remote_config(request: Request):
     if isinstance(incoming, dict):
         current.update(incoming)
         _save_json(_CONFIG_FILE, current)
+        dead: list[WebSocket] = []
+        payload = json.dumps({"type": "config_updated", "ts": int(time.time() * 1000)})
+        for client in list(_BROADCAST_CLIENTS):
+            try:
+                await client.send_text(payload)
+            except Exception:
+                dead.append(client)
+        for d in dead:
+            _BROADCAST_CLIENTS.discard(d)
     return current
 
 
