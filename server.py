@@ -11,6 +11,7 @@ import secrets
 import shutil
 import socket
 import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -273,7 +274,169 @@ def _decrypt_payload(obj: dict) -> bytes | None:
         return None
 
 
+_CLOUD_PERSIST_FILES = {
+    _USERS_FILE,
+    _PROMOS_FILE,
+    _PAYMENTS_FILE,
+    _BROADCASTS_FILE,
+    _CONFIG_FILE,
+    _ADMIN_SECURITY_FILE,
+    _DEVICES_FILE,
+    _NOTIFS_FILE,
+}
+_CLOUD_BRANCH = (os.environ.get("RV_STATE_BRANCH") or "state").strip()
+_CLOUD_LOCK = threading.Lock()
+_CLOUD_SHAS: dict[str, str] = {}
+_CLOUD_DIRTY: set[str] = set()
+_CLOUD_TIMER: threading.Timer | None = None
+_CLOUD_LOADED = False
+_CLOUD_LAST_SYNC_MS = 0
+_CLOUD_LAST_ERROR = ""
+
+
+def _cloud_repo_and_token() -> tuple[str, str]:
+    token = (os.environ.get("RV_GITHUB_TOKEN") or "").strip()
+    repo = (os.environ.get("RV_GITHUB_REPO") or "edrisalidriseali/reels-vault-backend").strip()
+    return repo, token
+
+
+def _cloud_pull_all() -> None:
+    global _CLOUD_LOADED, _CLOUD_LAST_SYNC_MS, _CLOUD_LAST_ERROR
+    with _CLOUD_LOCK:
+        if _CLOUD_LOADED:
+            return
+        _CLOUD_LOADED = True
+    repo, token = _cloud_repo_and_token()
+    if not token or not repo:
+        return
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "ReelsVaultServer/1.0",
+    }
+    for path in _CLOUD_PERSIST_FILES:
+        name = os.path.basename(path)
+        url = f"https://api.github.com/repos/{repo}/contents/cloud_state/{name}?ref={_CLOUD_BRANCH}"
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                obj = json.loads(resp.read().decode("utf-8"))
+            sha = obj.get("sha")
+            content_b64 = obj.get("content", "")
+            if sha:
+                with _CLOUD_LOCK:
+                    _CLOUD_SHAS[name] = sha
+            if content_b64:
+                raw_bytes = base64.b64decode(content_b64)
+                with open(path, "wb") as f:
+                    f.write(raw_bytes)
+                _CLOUD_LAST_SYNC_MS = int(time.time() * 1000)
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                _CLOUD_LAST_ERROR = f"pull {name}: HTTP {e.code}"
+        except Exception as e:
+            _CLOUD_LAST_ERROR = f"pull {name}: {e}"
+
+
+def _cloud_push_single(path: str) -> None:
+    global _CLOUD_LAST_SYNC_MS, _CLOUD_LAST_ERROR
+    repo, token = _cloud_repo_and_token()
+    if not token or not repo or not os.path.isfile(path):
+        return
+    name = os.path.basename(path)
+    url = f"https://api.github.com/repos/{repo}/contents/cloud_state/{name}"
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "User-Agent": "ReelsVaultServer/1.0",
+    }
+    with open(path, "rb") as f:
+        b64 = base64.b64encode(f.read()).decode("ascii")
+
+    for attempt in range(2):
+        with _CLOUD_LOCK:
+            sha = _CLOUD_SHAS.get(name)
+        if not sha:
+            try:
+                get_req = urllib.request.Request(f"{url}?ref={_CLOUD_BRANCH}", headers=headers)
+                with urllib.request.urlopen(get_req, timeout=8) as resp:
+                    sha = json.loads(resp.read().decode("utf-8")).get("sha")
+                    if sha:
+                        with _CLOUD_LOCK:
+                            _CLOUD_SHAS[name] = sha
+            except urllib.error.HTTPError:
+                sha = None
+            except Exception:
+                sha = None
+
+        body = {
+            "message": f"Persist {name}",
+            "content": b64,
+            "branch": _CLOUD_BRANCH,
+        }
+        if sha:
+            body["sha"] = sha
+        try:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode("utf-8"),
+                headers=headers,
+                method="PUT",
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+            new_sha = (res.get("content") or {}).get("sha")
+            if new_sha:
+                with _CLOUD_LOCK:
+                    _CLOUD_SHAS[name] = new_sha
+            _CLOUD_LAST_SYNC_MS = int(time.time() * 1000)
+            _CLOUD_LAST_ERROR = ""
+            return
+        except urllib.error.HTTPError as e:
+            if e.code == 409 and attempt == 0:
+                with _CLOUD_LOCK:
+                    _CLOUD_SHAS.pop(name, None)
+                continue
+            _CLOUD_LAST_ERROR = f"push {name}: HTTP {e.code}"
+            return
+        except Exception as e:
+            _CLOUD_LAST_ERROR = f"push {name}: {e}"
+            return
+
+
+def _flush_cloud_dirty() -> None:
+    with _CLOUD_LOCK:
+        paths = list(_CLOUD_DIRTY)
+        _CLOUD_DIRTY.clear()
+    for p in paths:
+        _cloud_push_single(p)
+
+
+def _schedule_cloud_push(path: str) -> None:
+    global _CLOUD_TIMER
+    if path not in _CLOUD_PERSIST_FILES:
+        return
+    repo, token = _cloud_repo_and_token()
+    if not token or not repo:
+        return
+    with _CLOUD_LOCK:
+        _CLOUD_DIRTY.add(path)
+        if _CLOUD_TIMER is not None:
+            _CLOUD_TIMER.cancel()
+        _CLOUD_TIMER = threading.Timer(1.5, _flush_cloud_dirty)
+        _CLOUD_TIMER.daemon = True
+        _CLOUD_TIMER.start()
+
+
+@app.on_event("startup")
+def _on_startup_cloud_sync() -> None:
+    _cloud_pull_all()
+
+
 def _load_json(path: str, default):
+    if path in _CLOUD_PERSIST_FILES and not _CLOUD_LOADED:
+        _cloud_pull_all()
     try:
         if os.path.isfile(path):
             with open(path, "r", encoding="utf-8") as f:
@@ -295,9 +458,11 @@ def _save_json(path: str, data) -> None:
         payload = _encrypt_payload(raw_bytes)
         with open(path, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False)
+        _schedule_cloud_push(path)
         return
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+    _schedule_cloud_push(path)
 
 
 def _hash_password(password: str, salt: str | None = None) -> str:
@@ -1345,6 +1510,20 @@ def admin_payment_action(pid: str, req: PaymentActionRequest):
                     _save_json(_USERS_FILE, users)
                 break
     return target
+
+
+@app.get("/admin/backup_status", dependencies=[Depends(require_admin)])
+def admin_backup_status():
+    repo, token = _cloud_repo_and_token()
+    return {
+        "configured": bool(token and repo),
+        "repo": repo,
+        "branch": _CLOUD_BRANCH,
+        "loaded": _CLOUD_LOADED,
+        "trackedFiles": sorted(_CLOUD_SHAS.keys()),
+        "lastSyncMs": _CLOUD_LAST_SYNC_MS,
+        "lastError": _CLOUD_LAST_ERROR,
+    }
 
 
 @app.get("/admin/2fa/status", dependencies=[Depends(require_admin)])
