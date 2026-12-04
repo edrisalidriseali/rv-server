@@ -252,10 +252,14 @@ def _compute_promo_effect(promo_item: dict, trial_days: int) -> tuple[bool, bool
 def referral_download_page(ref: str = ""):
     cfg = get_remote_config()
     v_name = html_lib.escape(str(cfg.get("latestVersionName") or "1.0.33"))
+    _, asset_size = _resolve_private_release_asset()
+    size_label = f"{round(asset_size / (1024 * 1024), 1)} MB" if asset_size else "~58 MB"
     clean_ref = html_lib.escape(ref.strip().upper())
     ref_block = (
-        f'<div class="ref-box">রেফারেল কোড: <strong id="refCode">{clean_ref}</strong> '
-        f'<button class="copy-btn" onclick="navigator.clipboard.writeText(\'{clean_ref}\')">কপি</button></div>'
+        f'<div class="ref-banner">'
+        f'<div><span class="ref-label">আমন্ত্রণ কোড</span><strong id="refCode">{clean_ref}</strong></div>'
+        f'<button type="button" class="copy-btn" onclick="copyRef(this)">কপি করুন</button>'
+        f'</div>'
         if clean_ref
         else ""
     )
@@ -264,28 +268,216 @@ def referral_download_page(ref: str = ""):
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Reels Vault — অ্যাপ ডাউনলোড</title>
+  <title>ReelsVault — অফলাইন ভিডিও সেভার</title>
   <style>
-    body {{ margin:0; font-family: system-ui, sans-serif; background:#0b0d12; color:#f5f5f7; display:flex; align-items:center; justify-content:center; min-height:100vh; padding:20px; }}
-    .card {{ max-width:420px; width:100%; background:#141824; border:1px solid rgba(255,255,255,0.1); border-radius:20px; padding:26px; text-align:center; box-shadow:0 16px 40px rgba(0,0,0,0.45); }}
-    .badge {{ display:inline-block; background:rgba(255,45,85,0.16); color:#ff4d6d; padding:6px 12px; border-radius:999px; font-size:12px; font-weight:700; margin-bottom:12px; }}
-    h1 {{ margin:0 0 8px; font-size:24px; }}
-    p {{ color:#a1a1aa; font-size:14px; line-height:1.5; margin:0 0 18px; }}
-    .ref-box {{ background:#1c2233; border:1px dashed rgba(255,255,255,0.2); border-radius:12px; padding:12px; margin-bottom:18px; font-size:14px; }}
-    .copy-btn {{ margin-left:8px; background:#0a84ff; color:#fff; border:none; border-radius:8px; padding:5px 10px; cursor:pointer; font-weight:600; }}
-    .dl-btn {{ display:block; background:linear-gradient(135deg,#ff2d55,#0a84ff); color:#fff; text-decoration:none; padding:14px 18px; border-radius:14px; font-weight:700; font-size:15px; }}
-    .ver {{ margin-top:12px; font-size:12px; color:#71717a; }}
+    :root {{
+      --bg: #0f1115;
+      --surface: #171a21;
+      --surface-2: #1f242e;
+      --border: #2a303d;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --accent: #e11d48;
+      --accent-hover: #be123c;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans Bengali", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+      padding: 24px 16px 40px;
+    }}
+    .wrap {{
+      max-width: 460px;
+      margin: 0 auto;
+    }}
+    .card {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+    }}
+    .app-head {{
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 18px;
+    }}
+    .app-icon {{
+      width: 60px;
+      height: 60px;
+      border-radius: 14px;
+      background: #12141a;
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }}
+    .app-title h1 {{
+      margin: 0;
+      font-size: 21px;
+      font-weight: 700;
+      letter-spacing: -0.2px;
+    }}
+    .app-sub {{
+      margin-top: 2px;
+      font-size: 13px;
+      color: var(--muted);
+    }}
+    .meta-row {{
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      padding: 12px 0;
+      margin-bottom: 18px;
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      text-align: center;
+    }}
+    .meta-item strong {{
+      display: block;
+      font-size: 14px;
+      color: var(--text);
+    }}
+    .meta-item span {{
+      font-size: 11.5px;
+      color: var(--muted);
+    }}
+    .ref-banner {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      margin-bottom: 16px;
+    }}
+    .ref-label {{
+      display: block;
+      font-size: 11px;
+      color: var(--muted);
+    }}
+    .ref-banner strong {{
+      font-size: 15px;
+      letter-spacing: 0.5px;
+    }}
+    .copy-btn {{
+      background: #2b3240;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }}
+    .dl-btn {{
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      width: 100%;
+      background: var(--accent);
+      color: #fff;
+      text-decoration: none;
+      padding: 13px 18px;
+      border-radius: 12px;
+      font-weight: 700;
+      font-size: 15px;
+      transition: background 0.15s ease;
+    }}
+    .dl-btn:hover {{ background: var(--accent-hover); }}
+    .platforms {{
+      margin-top: 14px;
+      font-size: 12.5px;
+      color: var(--muted);
+      text-align: center;
+    }}
+    .section {{
+      margin-top: 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px 20px;
+    }}
+    .section h2 {{
+      margin: 0 0 10px;
+      font-size: 14.5px;
+      font-weight: 700;
+    }}
+    .list {{
+      margin: 0;
+      padding-left: 18px;
+      font-size: 13px;
+      color: #d1d5db;
+    }}
+    .list li + li {{ margin-top: 6px; }}
+    .foot {{
+      margin-top: 18px;
+      text-align: center;
+      font-size: 12px;
+      color: #6b7280;
+    }}
   </style>
 </head>
 <body>
-  <div class="card">
-    <div class="badge">অফলাইন শর্ট ভিডিও ও রিলস ভল্ট</div>
-    <h1>Reels Vault</h1>
-    <p>Facebook, YouTube, Instagram ও TikTok-এর ভিডিও একবার ডাউনলোড করে অফলাইনে দেখুন।</p>
-    {ref_block}
-    <a class="dl-btn" href="/download/apk">ReelsVault.apk ডাউনলোড করুন</a>
-    <div class="ver">সর্বশেষ ভার্সন: v{v_name}</div>
+  <div class="wrap">
+    <div class="card">
+      <div class="app-head">
+        <div class="app-icon">
+          <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
+            <path d="M12 2L4 5.5V11.5C4 16.8 7.4 21.6 12 23C16.6 21.6 20 16.8 20 11.5V5.5L12 2Z" stroke="#f3f4f6" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M10 8.8L15.5 12L10 15.2V8.8Z" fill="#e11d48"/>
+          </svg>
+        </div>
+        <div class="app-title">
+          <h1>ReelsVault</h1>
+          <div class="app-sub">অফলাইন শর্ট ভিডিও ও রিলস সেভার</div>
+        </div>
+      </div>
+
+      <div class="meta-row">
+        <div class="meta-item"><strong>v{v_name}</strong><span>ভার্সন</span></div>
+        <div class="meta-item"><strong>{size_label}</strong><span>ফাইল সাইজ</span></div>
+        <div class="meta-item"><strong>Android 8+</strong><span>সাপোর্ট</span></div>
+      </div>
+
+      {ref_block}
+
+      <a class="dl-btn" href="/download/apk">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+          <path d="M12 3V15M12 15L7 10M12 15L17 10M4 19H20" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        ReelsVault APK ডাউনলোড করুন
+      </a>
+      <div class="platforms">Facebook • YouTube • Instagram • TikTok • Threads • Reddit • LinkedIn</div>
+    </div>
+
+    <div class="section">
+      <h2>কীভাবে ইনস্টল করবেন</h2>
+      <ol class="list">
+        <li>উপরের বাটনে চেপে <strong>ReelsVault.apk</strong> ডাউনলোড করুন।</li>
+        <li>ফাইলে ট্যাপ করে <em>Install unknown apps</em> অনুমতি দিন।</li>
+        <li>অ্যাপ খুলে সাইন-আপ করুন (আমন্ত্রণ কোড থাকলে বসিয়ে নিন)।</li>
+      </ol>
+    </div>
+
+    <div class="foot">ReelsVault Official Release</div>
   </div>
+
+  <script>
+    function copyRef(btn) {{
+      var code = document.getElementById('refCode').innerText;
+      navigator.clipboard.writeText(code);
+      btn.innerText = 'কপি হয়েছে';
+      setTimeout(function() {{ btn.innerText = 'কপি করুন'; }}, 1800);
+    }}
+  </script>
 </body>
 </html>"""
 
