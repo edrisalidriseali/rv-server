@@ -1,0 +1,18 @@
+{
+  "referralEnabled": true,
+  "referralThreshold": 5,
+  "referralRewardDays": 30,
+  "referralBaseUrl": "https://rv-app.onrender.com",
+  "initialFeeBdt": 100,
+  "referralWaivesInitialFee": true,
+  "trialDays": 7,
+  "monthlyPriceBdt": 30,
+  "monthlyPriceUsd": 5,
+  "bkashNumber": "01302927167",
+  "nagadNumber": "01302927167",
+  "rocketNumber": "",
+  "whatsappNumber": "+8801302927167",
+  "tutorialVideoUrl": "",
+  "noticeMessage": "",
+  "remoteParserUrl": ""
+}
