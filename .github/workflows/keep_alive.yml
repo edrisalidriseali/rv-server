@@ -1,0 +1,13 @@
+name: Keep Render Alive 24/7
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Render /health
+        run: curl -fsS --max-time 25 https://rv-app.onrender.com/health
