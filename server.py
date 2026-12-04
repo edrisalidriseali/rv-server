@@ -71,6 +71,7 @@ class PromoCreate(BaseModel):
     durationDays: int = -1
     maxUses: int = 1
     isActive: bool = True
+    purpose: str = ""
 
 
 class PromoRedeem(BaseModel):
@@ -1222,6 +1223,7 @@ def create_promo(req: PromoCreate):
         "maxUses": max(1, req.maxUses),
         "usedCount": int(existing.get("usedCount", 0)) if existing else 0,
         "isActive": req.isActive,
+        "purpose": req.purpose.strip(),
         "createdAtMs": int(existing.get("createdAtMs", time.time() * 1000)) if existing else int(time.time() * 1000),
     }
     items.insert(0, item)
